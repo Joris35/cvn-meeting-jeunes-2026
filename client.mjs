@@ -2,6 +2,9 @@ import {EVENTS,ranking,timeText,parseEvent} from './core.mjs';
 import {API_URL} from './config.mjs';
 let distance=25,cat='U10',sex='F',mode='all',source='live',rows=[],snapshot=null,busy=false,imported=[];
 const $=id=>document.getElementById(id);
+const START=Date.parse('2026-12-12T06:00:00Z');
+let nextPoll=0;
+const isScheduled=()=>Date.now()<START;
 const overview=new URLSearchParams(location.search).get('view')==='direct';
 const params=new URLSearchParams(location.search);
 if([25,50,100].includes(Number(params.get('distance'))))distance=Number(params.get('distance'));
@@ -37,12 +40,41 @@ function table(items,ranked){let filtered=items.filter(a=>(a.name+' '+a.club+' '
 let content=table(group.rankable,true);if(mode==='all'){let pending=table(group.pending,false),excluded=table(group.excluded,false);if(pending)content+='<div class="section-title">Courses incomplètes · non classés</div>'+pending;if(excluded)content+='<div class="section-title">Non classés · forfait, abandon ou disqualification</div>'+excluded;}
 if(!rowsOut)content='<div class="empty"><strong>'+ (query?'Aucun nageur trouvé':source==='live'?'Aucune performance à afficher':'Aucun nageur dans ce classement')+'</strong><p>'+(query?'Essaie un autre nom ou club.':source==='live'?'Les résultats apparaîtront ici au fil de leur publication sur LiveFFN.':'Sélectionne un autre challenge ou une autre catégorie.')+'</p></div>';$('table').innerHTML=content;
 if(overview)renderOverview(dataRows);
-let badge=$('badge'),msg=$('message');badge.classList.toggle('warn',source!=='live'||snapshot?.state!=='live');if(source==='demo'){badge.textContent='DÉMONSTRATION';msg.textContent='Données entièrement fictives — aucun résultat officiel.';}else if(source==='import'){badge.textContent='IMPORT MANUEL';msg.textContent='Résultats issus de fichiers HTML, sans actualisation automatique.';}else{badge.textContent=snapshot?.state==='live'?'DIRECT':snapshot?.state==='error'?'CONNEXION INDISPONIBLE':snapshot?.state==='waiting'?'EN ATTENTE':'CONNEXION…';msg.textContent=snapshot?.state==='live'?'Résultats provisoires LiveFFN.':snapshot?.state==='error'?('Erreur de récupération. '+(snapshot.updated?'Dernière copie conservée. ':'')+(snapshot.error||'')):snapshot?.state==='waiting'?'Aucun résultat publié pour le moment.':'Recherche des résultats LiveFFN.';}
+let badge=$('badge'),msg=$('message');badge.classList.toggle('warn',source!=='live'||snapshot?.state!=='live');if(source==='demo'){badge.textContent='DÉMONSTRATION';msg.textContent='Données entièrement fictives — aucun résultat officiel.';}else if(source==='import'){badge.textContent='IMPORT MANUEL';msg.textContent='Résultats issus de fichiers HTML, sans actualisation automatique.';}else{badge.textContent=snapshot?.state==='backup'?'SECOURS':snapshot?.state==='live'?'DIRECT':snapshot?.state==='error'?'CONNEXION INDISPONIBLE':snapshot?.state==='waiting'?'EN ATTENTE':'CONNEXION…';msg.textContent=snapshot?.state==='backup'?'Derniers résultats officiels importés par l’organisation (mise à jour manuelle).':snapshot?.state==='live'?'Résultats provisoires LiveFFN.':snapshot?.state==='error'?('Erreur de récupération. '+(snapshot.updated?'Dernière copie conservée. ':'')+(snapshot.error||'')+' — réessai automatique temporisé.'):snapshot?.state==='waiting'?(isScheduled()?'Meeting samedi 12 décembre : collecte programmée à 7 h. Aucun résultat publié pour le moment.':'Aucun résultat publié pour le moment.'):'Recherche des résultats LiveFFN.';}
 $('last').textContent=source==='live'?(snapshot?.updated?'Dernière récupération : '+new Date(snapshot.updated).toLocaleTimeString('fr-FR',{timeZone:'Europe/Paris'})+' · actualisation 30 s':'Actualisation automatique toutes les 30 s'):source==='import'?'Import local · pas de synchronisation':'Mode test · données fictives';
 $('demo').textContent=source==='live'?'Démonstration':'Retour au direct';
+$('backupExport').hidden=source!=='import'||!imported.length;
 }
-async function refresh(){if(busy||source!=='live')return;busy=true;$('refresh').disabled=true;try{if(!API_URL)throw Error('Adresse du Worker à configurer');let r=await fetch(API_URL,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let result=await r.json();if(!Array.isArray(result.rows))throw Error('Réponse inattendue');snapshot=result;rows=result.rows;}catch(e){snapshot={...(snapshot||{}),state:'error',error:e.message};}finally{busy=false;$('refresh').disabled=false;render();}}
+async function refresh(){
+ if(busy||source!=='live')return;
+ if(isScheduled()){snapshot={state:'waiting',rows:[],events:0,updated:null};rows=[];render();return;}
+ if(Date.now()<nextPoll)return;
+ busy=true;$('refresh').disabled=true;
+ let result;
+ try{
+  if(!API_URL)throw Error('Adresse du Worker à configurer');
+  let r=await fetch(API_URL,{cache:'no-store',signal:AbortSignal.timeout(20000)});
+  if(!r.ok)throw Error('HTTP '+r.status);
+  result=await r.json();if(!Array.isArray(result.rows))throw Error('Réponse inattendue');
+ }catch(e){result={...(snapshot||{}),rows,state:'error',error:e.message};}
+ if(result.state==='error'){
+  nextPoll=Date.now()+120000;
+  try{
+   const r=await fetch('./resultats-secours.json',{cache:'no-store',signal:AbortSignal.timeout(10000)});
+   if(r.ok){const b=await r.json();if(b.competition===95363&&Array.isArray(b.rows)&&b.rows.length&&Date.parse(b.updated)>=Date.parse(result.updated||'1970-01-01'))result={...b,state:'backup'};}
+  }catch{}
+ }
+ if(snapshot?.state==='backup'&&(!result.rows?.length||Date.parse(snapshot.updated)>Date.parse(result.updated||'1970-01-01')))result={...snapshot,state:'backup'};
+ snapshot=result;rows=Array.isArray(result.rows)?result.rows:rows;
+ busy=false;$('refresh').disabled=false;render();
+}
 $('search').addEventListener('input',render);$('overviewSearch').addEventListener('input',render);$('demo').onclick=()=>{source=source==='live'?'demo':'live';render();if(source==='live')refresh();};$('refresh').onclick=()=>{source='live';render();refresh();};$('projection').onclick=()=>{let on=document.body.classList.toggle('project');$('projection').textContent=on?'Quitter la projection':'Mode projection';if(on){document.documentElement.requestFullscreen?.().catch(()=>{});}else if(document.fullscreenElement)document.exitFullscreen?.();};document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement){document.body.classList.remove('project');$('projection').textContent='Mode projection';}});
 $('import').onchange=async e=>{let files=[...e.target.files];try{let parsed=(await Promise.all(files.map(async f=>{let html=await f.text();if(!/competition=95363(?:&|&amp;|")/.test(html))throw Error("Fichier ne correspondant pas au Meeting Jeunes 95363.");return parseEvent(html);}))).flat();if(!parsed.length)throw Error('Aucun résultat de séries reconnu dans ces fichiers.');let map=new Map(imported.map(r=>[r.sex+r.distance+r.stroke+r.id,r]));for(let r of parsed)map.set(r.sex+r.distance+r.stroke+r.id,r);imported=[...map.values()];source='import';render();}catch(err){alert(err.message);}finally{e.target.value='';}};
 $('export').onclick=()=>{let {rankable}=ranking(data(),distance,cat,sex);if(!rankable.length){alert('Aucun nageur classé dans ce challenge.');return;}const f=v=>'"'+String(v??'').replace(/"/g,'""')+'"';let csv=[['Source','Rang','Nageur','Naissance','Club',...EVENTS[distance].map(k=>labels[k]),'Total'].map(f).join(';'),...rankable.map(a=>[source==='demo'?'DÉMO':source==='import'?'IMPORT':'LIVEFFN PROVISOIRE',a.rank,a.name,a.year,a.club,...EVENTS[distance].map(k=>distance===25?timeText(a.races[k].time):a.races[k].points),distance===25?timeText(a.total):a.total].map(f).join(';'))].join('\r\n');let u=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));let link=document.createElement('a');link.href=u;link.download='CVN-'+source+'-'+distance+'m-'+cat+'-'+sex+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(u),1000);};
+$('backupExport').onclick=()=>{
+ if(source!=='import'||!imported.length)return;
+ const payload={competition:95363,rows:imported,events:new Set(imported.map(r=>r.sex+r.distance+r.stroke)).size,updated:new Date().toISOString()};
+ const url=URL.createObjectURL(new Blob([JSON.stringify(payload)],{type:'application/json'}));
+ const a=document.createElement('a');a.href=url;a.download='resultats-secours.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
 render();refresh();setInterval(refresh,30000);
